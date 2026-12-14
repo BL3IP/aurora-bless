@@ -274,9 +274,17 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)
+    let res = f
+        .write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            fs::rename(&tmp, path)
+        });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1204,5 +1212,15 @@ Services=00001800-0000-1000-8000-00805f9b34fb;00001812-0000-1000-8000-00805f9b34
             .filter_map(|l| l.strip_prefix("pause ")?.parse::<u64>().ok())
             .sum();
         assert_eq!(paused, 59);
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_file_on_rename_error() {
+        let s = Scratch::new("atomicfail");
+        // Renaming a file onto an existing directory fails with EISDIR.
+        let target = s.0.join("info");
+        fs::create_dir(&target).unwrap();
+        assert!(write_atomic(&target, "[LinkKey]\nKey=SECRET\n").is_err());
+        assert!(!target.with_extension("aurora-btsync.tmp").exists());
     }
 }
