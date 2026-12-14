@@ -153,7 +153,6 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
 
     fn apply(&mut self, w: &mut dyn crate::NvramWriter) -> crate::Result<()> {
         let ap = self.active_part();
-        let offset;
         // there aren't really any sections in v3 but the store header still
         // specifies limits for maximum combined size of each kind of variable
         if ap.system_used() > ap.system_size() {
@@ -165,32 +164,32 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
 
         // if total size is too big, copy added variables to the next bank
         if ap.total_used() <= ap.usable_size() {
-            offset = (self.active * PARTITION_SIZE) as u32;
+            let offset = (self.active * PARTITION_SIZE) as u32;
+            let mut data = Vec::with_capacity(ap.header.size());
+            ap.serialize(&mut data);
+            w.write_all(offset, &data)
+                .map_err(|e| Error::ApplyError(e))?;
         } else {
+            // must only clone 0x7F variables to the next partition
+            let cloned = ap.clone_active();
+            // we could still have too many active variables: check against the
+            // declared store size before erasing the target bank or mutating state
+            if cloned.total_used() > cloned.header.size() {
+                return Err(Error::SectionTooBig);
+            }
             let new_active = (self.active + 1) % self.partitions.len();
-            offset = (new_active * PARTITION_SIZE) as u32;
+            let offset = (new_active * PARTITION_SIZE) as u32;
+            let mut data = Vec::with_capacity(cloned.header.size());
+            cloned.serialize(&mut data);
             if !self.partitions[new_active].empty() {
                 w.erase_if_needed(offset, PARTITION_SIZE)
                     .map_err(|e| Error::ApplyError(e))?;
             }
-            // must only clone 0x7F variables to the next partition
-            self.partitions[new_active] = Slot::Valid(
-                self.partitions[self.active]
-                    .as_ref()
-                    .unwrap()
-                    .clone_active(),
-            );
+            w.write_all(offset, &data)
+                .map_err(|e| Error::ApplyError(e))?;
+            self.partitions[new_active] = Slot::Valid(cloned);
             self.active = new_active;
-            // we could still have too many active variables
-            if self.active_part().total_used() > PARTITION_SIZE {
-                return Err(Error::SectionTooBig);
-            }
         }
-
-        let mut data = Vec::with_capacity(PARTITION_SIZE);
-        self.active_part().serialize(&mut data);
-        w.write_all(offset, &data)
-            .map_err(|e| Error::ApplyError(e))?;
         Ok(())
     }
 }
@@ -230,9 +229,8 @@ impl<'a> Partition<'a> {
                     }
                 }
                 if empty {
-                    // check where exactly the "empty" space ends
-                    // (it might not be at the end of partition)
-                    offset += VAR_HEADER_SIZE;
+                    // check where exactly the erased 0xFF space ends, including
+                    // the header slot itself so zero-filled bytes force rollover
                     while offset < header.size() {
                         if nvr[offset] != 0xFF {
                             empty_region_end = offset;
@@ -1044,6 +1042,96 @@ mod tests {
         assert_eq!(nvr.erase_count, 0);
         assert_eq!(nv_after.active, 1);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollover_section_too_big_does_not_erase_next_bank() -> crate::Result<()> {
+        let mut nvr = TestNvram::new(empty_nvram(2));
+        nvr.data[PARTITION_SIZE..PARTITION_SIZE + 13].copy_from_slice(b"previous-bank");
+        let before = nvr.get_data().to_owned();
+        let mut nv = Nvram::parse(&before)?;
+
+        // Each section fits within its own quota (0x4000 + 0xc000 == PARTITION_SIZE),
+        // so adding the 24-byte store header overflows the bank on rollover.
+        let sys_val = vec![b's'; 0x4000 - VAR_HEADER_SIZE - 2];
+        let com_val = vec![b'c'; 0xc000 - VAR_HEADER_SIZE - 2];
+        nv.active_part_mut()
+            .insert_variable(b"s", Cow::Borrowed(&sys_val), VarType::System);
+        nv.active_part_mut()
+            .insert_variable(b"c", Cow::Borrowed(&com_val), VarType::Common);
+
+        assert!(matches!(nv.apply(&mut nvr), Err(Error::SectionTooBig)));
+        assert_eq!(nvr.erase_count, 0);
+        assert_eq!(nvr.get_data(), &before[..]);
+        assert_eq!(nv.active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollover_respects_declared_store_size() -> crate::Result<()> {
+        let mut data = empty_nvram(2);
+        // Declared store size smaller than PARTITION_SIZE, with common quota matching it.
+        data[4..8].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[16..20].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[20..24].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[PARTITION_SIZE..PARTITION_SIZE + 13].copy_from_slice(b"previous-bank");
+
+        let mut nvr = TestNvram::new(data);
+        let before = nvr.get_data().to_owned();
+        let mut nv = Nvram::parse(&before)?;
+
+        // Fits in common_size (0x2000) and PARTITION_SIZE (0x10000), but exceeds
+        // the declared store size (0x2000) once the 24-byte store header is included.
+        let com_val = vec![b'c'; 0x2000 - VAR_HEADER_SIZE - 2];
+        nv.active_part_mut()
+            .insert_variable(b"c", Cow::Borrowed(&com_val), VarType::Common);
+
+        assert!(matches!(nv.apply(&mut nvr), Err(Error::SectionTooBig)));
+        assert_eq!(nvr.erase_count, 0);
+        assert_eq!(nvr.get_data(), &before[..]);
+        assert_eq!(nv.active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_padded_tail_rolls_over_instead_of_overwriting_zeros() -> crate::Result<()> {
+        let mut nvr = TestNvram::new(empty_nvram(2));
+        let data = nvr.get_data().to_owned();
+        let mut nv = Nvram::parse(&data)?;
+        nv.active_part_mut()
+            .insert_variable(b"first", Cow::Borrowed(b"val1"), VarType::Common);
+        nv.apply(&mut nvr)?;
+
+        // Zero-fill one variable header slot right after the existing variable,
+        // leaving 0xFF after it. NOR writes cannot turn 0x00 bits back into 1s.
+        let end = nv.active_part().total_used();
+        for b in &mut nvr.data[end..end + VAR_HEADER_SIZE] {
+            *b = 0x00;
+        }
+
+        let after_zero = nvr.get_data().to_owned();
+        let mut nv2 = Nvram::parse(&after_zero)?;
+        nv2.active_part_mut()
+            .insert_variable(b"second", Cow::Borrowed(b"val2"), VarType::Common);
+        nv2.apply(&mut nvr)?;
+
+        assert_eq!(nv2.active, 1);
+        let reparsed_data = nvr.get_data().to_owned();
+        let nv3 = Nvram::parse(&reparsed_data)?;
+        assert_eq!(nv3.active, 1);
+        assert_eq!(
+            nv3.active_part()
+                .get_variable(b"first", VarType::Common)
+                .map(|v| v.value()),
+            Some(Cow::Borrowed(&b"val1"[..]))
+        );
+        assert_eq!(
+            nv3.active_part()
+                .get_variable(b"second", VarType::Common)
+                .map(|v| v.value()),
+            Some(Cow::Borrowed(&b"val2"[..]))
+        );
         Ok(())
     }
 }
