@@ -110,22 +110,8 @@ fn real_main() -> Result<()> {
         }
     } else if let Some(spec) = &args.set_boot {
         let cands = get_boot_candidates()?;
-        let lc_name = spec.to_lowercase();
-        for cand in &cands {
-            if cand.volumes.iter().any(|n| n.name.to_lowercase() == lc_name) {
-                set_boot_volume_by_ref(device, &cand, &args, false)?;
-                return Ok(());
-            }
-        }
-        if let Ok(idx) = spec.parse::<usize>() {
-            let cand = cands
-                .into_iter()
-                .nth(idx - 1)
-                .ok_or(Error::OutOfRange)?;
-            set_boot_volume_by_ref(device, &cand, &args, false)?;
-        } else {
-            return Err(Error::VolumeNotFound);
-        }
+        let cand = select_boot_candidate(&cands, spec)?;
+        set_boot_volume_by_ref(device, cand, &args, false)?;
     } else if args.set_boot_macos {
         let cands = get_boot_candidates()?;
         let macos_cands: Vec<_> = cands
@@ -149,6 +135,25 @@ fn real_main() -> Result<()> {
     Ok(())
 }
 
+fn select_boot_candidate<'a>(
+    cands: &'a [BootCandidate],
+    spec: &str,
+) -> Result<&'a BootCandidate> {
+    let lc_name = spec.to_lowercase();
+    for cand in cands {
+        if cand.volumes.iter().any(|n| n.name.to_lowercase() == lc_name) {
+            return Ok(cand);
+        }
+    }
+    if let Ok(idx) = spec.parse::<usize>() {
+        idx.checked_sub(1)
+            .and_then(|i| cands.get(i))
+            .ok_or(Error::OutOfRange)
+    } else {
+        Err(Error::VolumeNotFound)
+    }
+}
+
 fn confirm() -> bool {
     print!("confirm? [y/N]: ");
     stdout().flush().unwrap();
@@ -163,7 +168,7 @@ fn get_vg_name(vg: &[Volume]) -> &str {
             return &v.name;
         }
     }
-    &vg[0].name
+    vg.first().map(|v| v.name.as_str()).unwrap_or("<unnamed>")
 }
 
 fn print_boot_target(args: &Args, device: &str) -> Result<()> {
@@ -267,5 +272,57 @@ mod tests {
         let msg = error_to_string(latched);
         assert!(msg.contains("latched read-only"), "{msg}");
         assert!(!msg.contains("try running with sudo?"), "{msg}");
+    }
+
+    fn make_cand(name: &str) -> BootCandidate {
+        BootCandidate {
+            part_uuid: uuid::Uuid::nil(),
+            vg_uuid: uuid::Uuid::nil(),
+            volumes: vec![Volume {
+                name: name.to_string(),
+                is_system: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn set_boot_zero_returns_out_of_range_without_underflow() {
+        let cands = vec![make_cand("Macintosh HD"), make_cand("Aurora Linux")];
+        assert!(matches!(
+            select_boot_candidate(&cands, "0"),
+            Err(Error::OutOfRange)
+        ));
+        assert!(matches!(
+            select_boot_candidate(&cands, "3"),
+            Err(Error::OutOfRange)
+        ));
+        assert_eq!(
+            get_vg_name(&select_boot_candidate(&cands, "1").unwrap().volumes),
+            "Macintosh HD"
+        );
+        assert_eq!(
+            get_vg_name(&select_boot_candidate(&cands, "aurora linux").unwrap().volumes),
+            "Aurora Linux"
+        );
+        assert!(matches!(
+            select_boot_candidate(&cands, "nonexistent"),
+            Err(Error::VolumeNotFound)
+        ));
+    }
+
+    #[test]
+    fn get_vg_name_handles_empty_volume_list() {
+        assert_eq!(get_vg_name(&[]), "<unnamed>");
+        let vols = vec![
+            Volume {
+                name: "Data".to_string(),
+                is_system: false,
+            },
+            Volume {
+                name: "System".to_string(),
+                is_system: true,
+            },
+        ];
+        assert_eq!(get_vg_name(&vols), "System");
     }
 }

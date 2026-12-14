@@ -310,6 +310,23 @@ pub fn get_boot_candidates() -> Result<Vec<BootCandidate>> {
 
 const ALT_BOOT_VAR: &'static [u8] = b"alt-boot-volume";
 
+fn parse_boot_volume(raw: &[u8]) -> Result<BootCandidate> {
+    let data = std::str::from_utf8(raw).map_err(|_| Error::Parse)?;
+    let mut parts = data.split(':');
+    let _fs_guid = parts.next().ok_or(Error::Parse)?;
+    let part_uuid = parts.next().ok_or(Error::Parse)?;
+    let part_vg_uuid = parts.next().ok_or(Error::Parse)?;
+    if parts.next().is_some() {
+        return Err(Error::Parse);
+    }
+
+    Ok(BootCandidate {
+        volumes: Vec::new(),
+        part_uuid: Uuid::parse_str(part_uuid).map_err(|_| Error::Parse)?,
+        vg_uuid: Uuid::parse_str(part_vg_uuid).map_err(|_| Error::Parse)?,
+    })
+}
+
 pub fn get_boot_volume(device: &str, next: bool) -> Result<BootCandidate> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -331,15 +348,7 @@ pub fn get_boot_volume(device: &str, next: bool) -> Result<BootCandidate> {
             .get_variable(b"boot-volume", VarType::System)
             .ok_or(Error::Parse);
     }
-    let data = String::from_utf8(v?.value().deref().to_vec()).unwrap();
-    let [_, part_uuid, part_vg_uuid]: [&str; 3] =
-        data.split(":").collect::<Vec<&str>>().try_into().unwrap();
-
-    Ok(BootCandidate {
-        volumes: Vec::new(),
-        part_uuid: Uuid::parse_str(part_uuid).unwrap(),
-        vg_uuid: Uuid::parse_str(part_vg_uuid).unwrap(),
-    })
+    parse_boot_volume(v?.value().deref())
 }
 
 pub fn clear_next_boot(device: &str) -> Result<bool> {
@@ -388,4 +397,101 @@ pub fn set_boot_volume(device: &str, cand: &BootCandidate, next: bool) -> Result
     );
     nv.apply(&mut file)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const BANK_SIZE: usize = 0x10000;
+
+    fn empty_v3_image() -> Vec<u8> {
+        #[rustfmt::skip]
+        const HEADER: [u8; 24] = [
+            0x33, 0x56, 0x56, 0x4e, 0x00, 0x00, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0xfe, 0x5a, 0x01, 0x00,
+            0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00,
+        ];
+        let mut data = vec![0xff; 2 * BANK_SIZE];
+        data[..HEADER.len()].copy_from_slice(&HEADER);
+        data
+    }
+
+    struct TempNvram(PathBuf);
+
+    impl TempNvram {
+        fn with_var(tag: &str, key: &[u8], val: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "aurora-bless-test-{}-{tag}.bin",
+                std::process::id()
+            ));
+            let img = empty_v3_image();
+            {
+                let mut nv = nvram_parse(&img).unwrap();
+                nv.prepare_for_write();
+                nv.active_part_mut()
+                    .insert_variable(key, Cow::Borrowed(val), VarType::System);
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, &img).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                nv.apply(&mut f).unwrap();
+            }
+            Self(path)
+        }
+
+        fn path_str(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TempNvram {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn get_boot_volume_roundtrip_and_next() {
+        let part_uuid = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let vg_uuid = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let val = format!(
+            "EF57347C-0000-AA11-AA11-00306543ECAC:{}:{}",
+            part_uuid.hyphenated().encode_upper(&mut Uuid::encode_buffer()),
+            vg_uuid.hyphenated().encode_upper(&mut Uuid::encode_buffer())
+        );
+        let nv = TempNvram::with_var("valid", b"boot-volume", val.as_bytes());
+        let got = get_boot_volume(nv.path_str(), false).unwrap();
+        assert_eq!(got.part_uuid, part_uuid);
+        assert_eq!(got.vg_uuid, vg_uuid);
+        let got_next = get_boot_volume(nv.path_str(), true).unwrap();
+        assert_eq!(got_next.part_uuid, part_uuid);
+        assert_eq!(got_next.vg_uuid, vg_uuid);
+    }
+
+    #[test]
+    fn get_boot_volume_rejects_malformed_nvram_without_panic() {
+        let cases: &[(&str, &[u8])] = &[
+            ("non-utf8", &[0xff, 0xfe, 0x80]),
+            ("empty", b""),
+            ("two-fields", b"EF57347C-0000-AA11-AA11-00306543ECAC:11111111-2222-3333-4444-555555555555"),
+            ("four-fields", b"a:11111111-2222-3333-4444-555555555555:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:extra"),
+            ("bad-part-uuid", b"EF57347C-0000-AA11-AA11-00306543ECAC:not-a-uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            ("bad-vg-uuid", b"EF57347C-0000-AA11-AA11-00306543ECAC:11111111-2222-3333-4444-555555555555:not-a-uuid"),
+        ];
+        for (name, raw) in cases {
+            let nv = TempNvram::with_var(name, b"boot-volume", raw);
+            let res = get_boot_volume(nv.path_str(), false);
+            assert!(
+                matches!(res, Err(Error::Parse)),
+                "case {name}: expected Err(Error::Parse), got {res:?}"
+            );
+        }
+    }
 }
