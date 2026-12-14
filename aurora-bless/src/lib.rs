@@ -18,6 +18,10 @@ impl NxSuperblock {
     const SIZE: usize = 1408;
     const MAGIC: u32 = 1112758350; //'BSXN'
     const MAX_FILE_SYSTEMS: usize = 100;
+    const MIN_BLOCK_SIZE: u32 = 4096;
+    const MAX_BLOCK_SIZE: u32 = 65536;
+    const XP_DESC_BLOCKS_IS_BTREE: u32 = 0x8000_0000;
+    const MAX_XP_DESC_BLOCKS: u32 = 65536;
     fn get_buf(&mut self) -> &mut [u8] {
         &mut self.0
     }
@@ -80,6 +84,7 @@ impl KVOff<'_> {
 
 struct OmapKey<'a>(&'a [u8]);
 impl OmapKey<'_> {
+    const SIZE: usize = 16;
     fn oid(&self) -> u64 {
         u64::from_le_bytes(self.0[0..8].try_into().unwrap())
     }
@@ -90,6 +95,7 @@ impl OmapKey<'_> {
 
 struct OmapVal<'a>(&'a [u8]);
 impl OmapVal<'_> {
+    const SIZE: usize = 16;
     fn flags(&self) -> u32 {
         u32::from_le_bytes(self.0[0..4].try_into().unwrap())
     }
@@ -148,34 +154,68 @@ fn pread<T: Read + Seek>(file: &mut T, pos: u64, target: &mut [u8]) -> io::Resul
     file.read_exact(target)
 }
 
-// should probably fix xids here
-fn lookup(_disk: &mut File, cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
-    if cur_node.level() != 0 {
-        unimplemented!();
-    }
-    if cur_node.flags() & BTreeNodePhys::FIXED_KV_SIZE != 0 {
-        let toc_off = cur_node.table_space().off() as usize + BTreeNodePhys::SIZE;
-        let key_start = toc_off + cur_node.table_space().len() as usize;
-        let val_end = cur_node.0.len()
-            - if cur_node.flags() & BTreeNodePhys::ROOT == 0 {
-                0
-            } else {
-                BTreeInfo::SIZE
-            };
-        for i in 0..cur_node.nkeys() as usize {
-            let entry = KVOff(&cur_node.0[(toc_off + i * KVOff::SIZE)..]);
-            let key_off = entry.k() as usize + key_start;
-            let map_key = OmapKey(&cur_node.0[key_off..]);
-            if map_key.oid() == key {
-                let val_off = val_end - entry.v() as usize;
-                let val = OmapVal(&cur_node.0[val_off..]);
-                return Some(val.paddr());
-            }
-        }
-        None
+fn validate_block_size(block_size: u32) -> io::Result<u32> {
+    if block_size.is_power_of_two()
+        && (NxSuperblock::MIN_BLOCK_SIZE..=NxSuperblock::MAX_BLOCK_SIZE).contains(&block_size)
+    {
+        Ok(block_size)
     } else {
-        unimplemented!();
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid APFS block size {block_size}"),
+        ))
     }
+}
+
+fn block_offset(block: u64, block_size: u64) -> io::Result<u64> {
+    block.checked_mul(block_size).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "APFS block offset overflow")
+    })
+}
+
+// should probably fix xids here
+fn lookup(cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
+    if cur_node.0.len() < BTreeNodePhys::SIZE {
+        return None;
+    }
+    if cur_node.level() != 0 || cur_node.flags() & BTreeNodePhys::FIXED_KV_SIZE == 0 {
+        return None;
+    }
+    let is_root = cur_node.flags() & BTreeNodePhys::ROOT != 0;
+    let val_end = cur_node
+        .0
+        .len()
+        .checked_sub(if is_root { BTreeInfo::SIZE } else { 0 })?;
+    let toc_off = BTreeNodePhys::SIZE.checked_add(cur_node.table_space().off() as usize)?;
+    let toc_len = cur_node.table_space().len() as usize;
+    let key_start = toc_off.checked_add(toc_len)?;
+    if key_start > val_end {
+        return None;
+    }
+    let nkeys = cur_node.nkeys() as usize;
+    if nkeys > toc_len / KVOff::SIZE {
+        return None;
+    }
+    for i in 0..nkeys {
+        let entry_off = toc_off + i * KVOff::SIZE;
+        let entry = KVOff(cur_node.0.get(entry_off..entry_off + KVOff::SIZE)?);
+        let key_off = key_start.checked_add(entry.k() as usize)?;
+        let key_end = key_off.checked_add(OmapKey::SIZE)?;
+        if key_end > val_end {
+            return None;
+        }
+        let map_key = OmapKey(cur_node.0.get(key_off..key_end)?);
+        if map_key.oid() == key {
+            let val_off = val_end.checked_sub(entry.v() as usize)?;
+            let val_end_off = val_off.checked_add(OmapVal::SIZE)?;
+            if val_off < key_start || val_end_off > val_end {
+                return None;
+            }
+            let val = OmapVal(cur_node.0.get(val_off..val_end_off)?);
+            return Some(val.paddr());
+        }
+    }
+    None
 }
 
 fn trim_zeroes(s: &[u8]) -> &[u8] {
@@ -187,44 +227,61 @@ fn trim_zeroes(s: &[u8]) -> &[u8] {
     s
 }
 
-fn scan_volume(disk: &mut File) -> io::Result<HashMap<Uuid, Vec<Volume>>> {
+fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Volume>>> {
     let mut sb = NxSuperblock::new();
     disk.read_exact(sb.get_buf())?;
     if sb.magic() != NxSuperblock::MAGIC {
         return Ok(HashMap::new());
     }
-    let block_size = sb.block_size() as u64;
-    for i in 0..sb.xp_desc_blocks() {
+    let block_size_u32 = validate_block_size(sb.block_size())?;
+    let block_size = block_size_u32 as u64;
+    let xp_desc_blocks = sb.xp_desc_blocks();
+    if xp_desc_blocks & NxSuperblock::XP_DESC_BLOCKS_IS_BTREE != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported B-tree checkpoint descriptor area",
+        ));
+    }
+    if xp_desc_blocks > NxSuperblock::MAX_XP_DESC_BLOCKS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("excessive APFS checkpoint descriptor block count {xp_desc_blocks}"),
+        ));
+    }
+    let xp_desc_base = sb.xp_desc_base();
+    for i in 0..xp_desc_blocks {
         let mut sbc = NxSuperblock::new();
-        pread(
-            disk,
-            (sb.xp_desc_base() + i as u64) * block_size,
-            sbc.get_buf(),
-        )?;
-        if sbc.magic() == NxSuperblock::MAGIC {
-            if sbc.xid() > sb.xid() {
-                sb = sbc;
+        let blk = xp_desc_base.checked_add(i as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "APFS checkpoint block overflow")
+        })?;
+        pread(disk, block_offset(blk, block_size)?, sbc.get_buf())?;
+        if sbc.magic() == NxSuperblock::MAGIC && sbc.xid() > sb.xid() {
+            if sbc.block_size() != block_size_u32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "mismatched APFS checkpoint block size",
+                ));
             }
+            sb = sbc;
         }
     }
     let mut omap_bytes = vec![0; OmapPhys::SIZE];
-    pread(disk, sb.omap_oid() * block_size, &mut omap_bytes)?;
+    pread(disk, block_offset(sb.omap_oid(), block_size)?, &mut omap_bytes)?;
     let omap = OmapPhys(&omap_bytes);
-    let mut node_bytes = vec![0; sb.block_size() as usize];
-    pread(disk, omap.tree_oid() * block_size, &mut node_bytes)?;
+    let mut node_bytes = vec![0; block_size_u32 as usize];
+    pread(disk, block_offset(omap.tree_oid(), block_size)?, &mut node_bytes)?;
     let node = BTreeNodePhys(&node_bytes);
     let mut vgs_found = HashMap::<Uuid, Vec<Volume>>::new();
+    let mut asb_bytes = vec![0; block_size_u32 as usize];
     for i in 0..NxSuperblock::MAX_FILE_SYSTEMS {
         let fs_id = sb.fs_oid(i);
         if fs_id == 0 {
             continue;
         }
-        let vsb = lookup(disk, &node, fs_id);
-        let mut asb_bytes = vec![0; sb.block_size() as usize];
-        if vsb.is_none() {
+        let Some(vsb) = lookup(&node, fs_id) else {
             continue;
-        }
-        pread(disk, vsb.unwrap() * sb.block_size() as u64, &mut asb_bytes)?;
+        };
+        pread(disk, block_offset(vsb, block_size)?, &mut asb_bytes)?;
         let asb = ApfsSuperblock(&asb_bytes);
         if asb.volume_group_id().is_nil() {
             continue;
@@ -493,5 +550,186 @@ mod tests {
                 "case {name}: expected Err(Error::Parse), got {res:?}"
             );
         }
+    }
+
+    fn write_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn make_nx_block(
+        block_size: u32,
+        xid: u64,
+        xp_desc_blocks: u32,
+        xp_desc_base: u64,
+        omap_oid: u64,
+        fs_oid0: u64,
+    ) -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        write_u64(&mut blk, 16, xid);
+        write_u32(&mut blk, 32, NxSuperblock::MAGIC);
+        write_u32(&mut blk, 36, block_size);
+        write_u32(&mut blk, 104, xp_desc_blocks);
+        write_u64(&mut blk, 112, xp_desc_base);
+        write_u64(&mut blk, 160, omap_oid);
+        write_u64(&mut blk, 184, fs_oid0);
+        blk
+    }
+
+    fn make_omap_block(tree_oid: u64) -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        write_u64(&mut blk, 48, tree_oid);
+        blk
+    }
+
+    fn make_omap_leaf_node(entries: &[(u64, u64)]) -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        write_u16(&mut blk, 32, BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE);
+        write_u16(&mut blk, 34, 0);
+        write_u32(&mut blk, 36, entries.len() as u32);
+        let toc_len = (entries.len() * KVOff::SIZE) as u16;
+        write_u16(&mut blk, 40, 0);
+        write_u16(&mut blk, 42, toc_len);
+        let toc_off = BTreeNodePhys::SIZE;
+        let key_start = toc_off + toc_len as usize;
+        let val_end = blk.len() - BTreeInfo::SIZE;
+        for (i, &(oid, paddr)) in entries.iter().enumerate() {
+            let k_rel = (i * 16) as u16;
+            let v_rel = ((i + 1) * 16) as u16;
+            write_u16(&mut blk, toc_off + i * KVOff::SIZE, k_rel);
+            write_u16(&mut blk, toc_off + i * KVOff::SIZE + 2, v_rel);
+            let k_off = key_start + k_rel as usize;
+            write_u64(&mut blk, k_off, oid);
+            write_u64(&mut blk, k_off + 8, 1);
+            let v_off = val_end - v_rel as usize;
+            write_u32(&mut blk, v_off, 0);
+            write_u32(&mut blk, v_off + 4, 4096);
+            write_u64(&mut blk, v_off + 8, paddr);
+        }
+        blk
+    }
+
+    fn make_apfs_sb_block(name: &str, vg_uuid: Uuid, role: u16) -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        blk[240..256].copy_from_slice(Uuid::from_u128(0x1234).as_bytes());
+        let nb = name.as_bytes();
+        blk[704..704 + nb.len()].copy_from_slice(nb);
+        write_u16(&mut blk, 964, role);
+        blk[1008..1024].copy_from_slice(vg_uuid.as_bytes());
+        blk
+    }
+
+    #[test]
+    fn scan_volume_handles_valid_image_and_checkpoint_xp_desc_base() {
+        let vg_uuid = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let mut img = vec![0u8; 8 * 4096];
+        // Block 0: primary superblock with xp_desc_base=1, xp_desc_blocks=3, xid=1
+        img[0..4096].copy_from_slice(&make_nx_block(4096, 1, 3, 1, 4, 0x400));
+        // Block 1: checkpoint xid=2 with a different xp_desc_base=99 (must not shift loop base)
+        img[4096..8192].copy_from_slice(&make_nx_block(4096, 2, 3, 99, 4, 0x400));
+        // Block 2: newest checkpoint xid=5 pointing to omap at block 5
+        img[8192..12288].copy_from_slice(&make_nx_block(4096, 5, 3, 1, 5, 0x400));
+        // Block 3: older checkpoint xid=3
+        img[12288..16384].copy_from_slice(&make_nx_block(4096, 3, 3, 1, 4, 0x400));
+        // Block 5: OMAP pointing to B-tree root at block 6
+        img[5 * 4096..6 * 4096].copy_from_slice(&make_omap_block(6));
+        // Block 6: OMAP B-tree leaf mapping 0x400 -> block 7
+        img[6 * 4096..7 * 4096].copy_from_slice(&make_omap_leaf_node(&[(0x400, 7)]));
+        // Block 7: APFS volume superblock
+        img[7 * 4096..8 * 4096].copy_from_slice(&make_apfs_sb_block("Macintosh HD", vg_uuid, VOL_ROLE_SYSTEM));
+
+        let mut cursor = io::Cursor::new(img);
+        let vgs = scan_volume(&mut cursor).expect("valid APFS image should scan cleanly");
+        let vols = vgs.get(&vg_uuid).expect("expected volume group");
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].name, "Macintosh HD");
+        assert!(vols[0].is_system);
+    }
+
+    #[test]
+    fn scan_volume_rejects_corrupt_block_size_and_overflows() {
+        for &bs in &[0u32, 512u32, 5000u32, 131072u32, u32::MAX] {
+            let mut img = vec![0u8; 4 * 4096];
+            img[0..4096].copy_from_slice(&make_nx_block(bs, 1, 0, 0, 1, 0x400));
+            let res = scan_volume(&mut io::Cursor::new(img));
+            assert!(res.is_err(), "block_size={bs} should fail cleanly, got {res:?}");
+        }
+
+        // Corrupt checkpoint attempting to shrink block_size after block 0 validated
+        let mut img = vec![0u8; 4 * 4096];
+        img[0..4096].copy_from_slice(&make_nx_block(4096, 1, 1, 1, 2, 0x400));
+        img[4096..8192].copy_from_slice(&make_nx_block(512, 9, 1, 1, 2, 0x400));
+        img[2 * 4096..3 * 4096].copy_from_slice(&make_omap_block(3));
+        img[3 * 4096..4 * 4096].copy_from_slice(&make_omap_leaf_node(&[(0x400, 3)]));
+        let res = scan_volume(&mut io::Cursor::new(img));
+        assert!(res.is_err(), "mismatched checkpoint block_size should fail cleanly");
+
+        // B-tree checkpoint descriptor flag and excessive xp_desc_blocks
+        for &cnt in &[NxSuperblock::XP_DESC_BLOCKS_IS_BTREE | 1, NxSuperblock::MAX_XP_DESC_BLOCKS + 1] {
+            let mut img = vec![0u8; 4096];
+            img[0..4096].copy_from_slice(&make_nx_block(4096, 1, cnt, 1, 1, 0x400));
+            let res = scan_volume(&mut io::Cursor::new(img));
+            assert!(res.is_err(), "xp_desc_blocks={cnt:#x} should fail cleanly");
+        }
+
+        // Overflowing omap_oid * block_size
+        let mut img = vec![0u8; 4096];
+        img[0..4096].copy_from_slice(&make_nx_block(4096, 1, 0, 0, u64::MAX / 4096 + 1, 0x400));
+        let res = scan_volume(&mut io::Cursor::new(img));
+        assert!(res.is_err(), "overflowing omap_oid should fail cleanly");
+
+        // Overflowing xp_desc_base + i
+        let mut img = vec![0u8; 4096];
+        img[0..4096].copy_from_slice(&make_nx_block(4096, 1, 2, u64::MAX, 1, 0x400));
+        let res = scan_volume(&mut io::Cursor::new(img));
+        assert!(res.is_err(), "overflowing xp_desc_base should fail cleanly");
+    }
+
+    #[test]
+    fn lookup_rejects_corrupt_btree_nodes_without_panic() {
+        // Node shorter than BTreeNodePhys header
+        assert_eq!(lookup(&BTreeNodePhys(&[0u8; 16]), 1), None);
+
+        // Node too small to hold BTreeInfo footer with ROOT flag
+        let mut tiny_root = vec![0u8; BTreeNodePhys::SIZE];
+        write_u16(&mut tiny_root, 32, BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE);
+        assert_eq!(lookup(&BTreeNodePhys(&tiny_root), 1), None);
+
+        // Non-leaf level (used to hit unimplemented!())
+        let mut non_leaf = make_omap_leaf_node(&[(1, 2)]);
+        write_u16(&mut non_leaf, 34, 1);
+        assert_eq!(lookup(&BTreeNodePhys(&non_leaf), 1), None);
+
+        // Missing FIXED_KV_SIZE flag (used to hit unimplemented!())
+        let mut var_kv = make_omap_leaf_node(&[(1, 2)]);
+        write_u16(&mut var_kv, 32, BTreeNodePhys::ROOT);
+        assert_eq!(lookup(&BTreeNodePhys(&var_kv), 1), None);
+
+        // Huge nkeys exceeding table_space
+        let mut bad_nkeys = make_omap_leaf_node(&[(1, 2)]);
+        write_u32(&mut bad_nkeys, 36, 10_000);
+        assert_eq!(lookup(&BTreeNodePhys(&bad_nkeys), 999), None);
+
+        // Entry key offset past end of node
+        let mut bad_k = make_omap_leaf_node(&[(1, 2)]);
+        write_u16(&mut bad_k, BTreeNodePhys::SIZE, 0xffff);
+        assert_eq!(lookup(&BTreeNodePhys(&bad_k), 1), None);
+
+        // Entry value offset larger than val_end (subtraction underflow)
+        let mut bad_v_underflow = make_omap_leaf_node(&[(1, 2)]);
+        write_u16(&mut bad_v_underflow, BTreeNodePhys::SIZE + 2, 0xffff);
+        assert_eq!(lookup(&BTreeNodePhys(&bad_v_underflow), 1), None);
+
+        // Entry value offset too small for 16-byte OmapVal
+        let mut bad_v_short = make_omap_leaf_node(&[(1, 2)]);
+        write_u16(&mut bad_v_short, BTreeNodePhys::SIZE + 2, 4);
+        assert_eq!(lookup(&BTreeNodePhys(&bad_v_short), 1), None);
     }
 }
