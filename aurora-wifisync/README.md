@@ -2,8 +2,10 @@
 
 Lets Linux join the Wi-Fi networks saved in macOS on first boot, without
 typing the passwords again. macOS shares the networks it knows with its boot
-environment in the `preferred-networks` NVRAM variable (SSID and WPA
-passphrase); `aurora-wifisync sync` writes them as NetworkManager profiles.
+environment in the `preferred-networks` and `current-network` NVRAM variables
+(SSID and WPA passphrase); `aurora-wifisync sync` writes them as NetworkManager
+profiles. Some macOS installs populate only `current-network`; when both are
+present, `current-network` takes precedence on matching SSIDs.
 
     aurora-wifisync list   # the networks saved in macOS (no keys printed)
     aurora-wifisync sync   # needs root

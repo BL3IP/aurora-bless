@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The `preferred-networks` NVRAM variable: the Wi-Fi networks macOS shares
-//! with its boot environment (recoveryOS uses them too).
+//! The `preferred-networks` and `current-network` NVRAM variables: the Wi-Fi
+//! networks macOS shares with its boot environment (recoveryOS uses them too).
 
 use std::fmt;
 
@@ -101,6 +101,23 @@ pub fn parse_networks(data: &[u8]) -> Vec<Network> {
         .collect()
 }
 
+/// Combines valid records from `current-network` and `preferred-networks`,
+/// deduplicating by SSID. When the same SSID appears in both, `current-network`
+/// wins because it reflects macOS's most recent association; an unusable record
+/// in `current-network` is skipped so a valid entry in `preferred-networks`
+/// still applies.
+pub fn merge_networks(current: Option<&[u8]>, preferred: Option<&[u8]>) -> Vec<Network> {
+    let mut nets: Vec<Network> = Vec::new();
+    for data in [current, preferred].into_iter().flatten() {
+        for net in parse_networks(data) {
+            if !nets.iter().any(|existing| existing.ssid == net.ssid) {
+                nets.push(net);
+            }
+        }
+    }
+    nets
+}
+
 #[cfg(test)]
 pub mod fixtures {
     use super::*;
@@ -167,5 +184,46 @@ mod tests {
         let n = Network { ssid: b"Home".to_vec(), psk: Some(Secret::Passphrase("hunter2hunter2".into())) };
         let s = format!("{n:?}");
         assert!(!s.contains("hunter2"), "{s}");
+    }
+
+    #[test]
+    fn merge_uses_current_network_when_preferred_is_absent() {
+        let cur = record(b"Home", Some(b"correct horse"));
+        let nets = merge_networks(Some(&cur), None);
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].ssid, b"Home");
+        assert_eq!(nets[0].psk, Some(Secret::Passphrase("correct horse".into())));
+    }
+
+    #[test]
+    fn merge_prefers_current_network_and_deduplicates() {
+        let cur = record(b"Home", Some(b"newpassphrase"));
+        let mut pref = record(b"Work", Some(b"workpass1"));
+        pref.extend(record(b"Home", Some(b"oldpassphrase")));
+        pref.extend(record(b"Work", Some(b"workpass2")));
+        pref.extend(record(b"Cafe", None));
+        let nets = merge_networks(Some(&cur), Some(&pref));
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0].ssid, b"Home");
+        assert_eq!(nets[0].psk, Some(Secret::Passphrase("newpassphrase".into())));
+        assert_eq!(nets[1].ssid, b"Work");
+        assert_eq!(nets[1].psk, Some(Secret::Passphrase("workpass1".into())));
+        assert_eq!(nets[2].ssid, b"Cafe");
+        assert_eq!(nets[2].psk, None);
+    }
+
+    #[test]
+    fn merge_falls_back_to_preferred_when_current_record_is_unusable() {
+        let bad_cur = record(b"Home", Some(b"short"));
+        let pref = record(b"Home", Some(b"validpass1"));
+        let nets = merge_networks(Some(&bad_cur), Some(&pref));
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].ssid, b"Home");
+        assert_eq!(nets[0].psk, Some(Secret::Passphrase("validpass1".into())));
+    }
+
+    #[test]
+    fn merge_handles_missing_variables() {
+        assert!(merge_networks(None, None).is_empty());
     }
 }

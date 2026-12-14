@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Use the Wi-Fi networks saved in macOS on Linux: macOS shares them with
-//! its boot environment in the `preferred-networks` NVRAM variable, and
-//! `aurora-wifisync sync` turns them into NetworkManager profiles. Keys are
-//! never printed or logged.
+//! its boot environment in the `preferred-networks` and `current-network`
+//! NVRAM variables, and `aurora-wifisync sync` turns them into NetworkManager
+//! profiles. Keys are never printed or logged.
 
 mod nm;
 mod parse;
@@ -11,7 +11,8 @@ use std::{fs, os::unix::fs::DirBuilderExt, path::Path, process::ExitCode, time::
 
 use apple_nvram::{nvram_parse, VarType};
 
-const WLAN_VAR: &str = "preferred-networks";
+const PREFERRED_VAR: &str = "preferred-networks";
+const CURRENT_VAR: &str = "current-network";
 const NM_DIR: &str = "/etc/NetworkManager/system-connections";
 
 fn main() -> ExitCode {
@@ -57,11 +58,17 @@ fn real_main() -> Result<(), String> {
     let data = fs::read(device).map_err(|e| format!("{device}: {e}"))?;
     let mut nv = nvram_parse(&data).map_err(|e| format!("{device}: {e:?}"))?;
     let active = nv.active_part_mut();
-    let Some(var) = active.get_variable(WLAN_VAR.as_bytes(), VarType::System) else {
+    let current = active
+        .get_variable(CURRENT_VAR.as_bytes(), VarType::System)
+        .map(|v| v.value());
+    let preferred = active
+        .get_variable(PREFERRED_VAR.as_bytes(), VarType::System)
+        .map(|v| v.value());
+    if current.is_none() && preferred.is_none() {
         println!("no Wi-Fi networks saved in NVRAM");
         return Ok(());
-    };
-    let nets = parse::parse_networks(&var.value());
+    }
+    let nets = parse::merge_networks(current.as_deref(), preferred.as_deref());
 
     match matches.subcommand() {
         Some(("sync", args)) => {
