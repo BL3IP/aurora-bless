@@ -35,18 +35,46 @@ where
             self.remaining -= 1;
             return Some(self.esc_out);
         }
-        if let Some(n) = self.inner.next() {
+        while let Some(n) = self.inner.next() {
             if n != 0xFF {
                 return Some(n);
             }
             let count = self.inner.next()?;
+            let run = count & 0x7F;
+            if run == 0 {
+                continue;
+            }
             self.esc_out = if count & 0x80 == 0 { 0 } else { 0xFF };
-            self.remaining = (count & 0x7F) - 1;
-            Some(self.esc_out)
+            self.remaining = run - 1;
+            return Some(self.esc_out);
+        }
+        None
+    }
+}
+
+fn escape_val(val: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(val.len());
+    let mut i = 0;
+    while i < val.len() {
+        let b = val[i];
+        if b == 0x00 || b == 0xFF {
+            let mut run = 1usize;
+            while i + run < val.len() && val[i + run] == b && run < 0x7F {
+                run += 1;
+            }
+            out.push(0xFF);
+            out.push(if b == 0x00 {
+                run as u8
+            } else {
+                0x80 | (run as u8)
+            });
+            i += run;
         } else {
-            None
+            out.push(b);
+            i += 1;
         }
     }
+    out
 }
 
 #[derive(Clone)]
@@ -145,7 +173,11 @@ pub struct Section<'a> {
 impl Section<'_> {
     pub fn parse(mut nvr: &[u8]) -> Result<Section<'_>> {
         let header = CHRPHeader::parse(nvr)?;
-        nvr = &nvr[16..];
+        let size = header.size as usize * 16;
+        if size < 16 || size > nvr.len() {
+            return Err(Error::ParseError);
+        }
+        nvr = &nvr[16..size];
         let mut values = HashMap::new();
         loop {
             let zero = slice_find(nvr, &0);
@@ -314,6 +346,11 @@ impl<'a> crate::Partition<'a> for Partition<'a> {
     }
 
     fn insert_variable(&mut self, key: &[u8], value: Cow<'a, [u8]>, typ: VarType) {
+        let value = if value.iter().any(|&b| b == 0x00 || b == 0xFF) {
+            Cow::Owned(escape_val(&value))
+        } else {
+            value
+        };
         match typ {
             VarType::Common => &mut self.common,
             VarType::System => &mut self.system,
@@ -505,6 +542,141 @@ mod tests {
         let mut h = Vec::new();
         header(b"common", 0x1000, &mut h);
         p[32..48].copy_from_slice(&h);
+        assert!(Section::parse(&p[32..]).is_err());
         assert!(Partition::parse(&p).is_err());
+    }
+
+    #[test]
+    fn test_section_zero_size_rejected() {
+        let mut v = Vec::new();
+        header(b"nvram", 4, &mut v);
+        v.extend_from_slice(&[0; 4]);
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&[0; 8]);
+        header(b"common", 0, &mut v);
+        let start = v.len();
+        header(b"system", 2, &mut v);
+        v.extend_from_slice(b"c=d");
+        v.resize(start + 32, 0);
+        let adler = adler32::adler32(&v[20..]).unwrap();
+        v[16..20].copy_from_slice(&adler.to_le_bytes());
+
+        assert!(Section::parse(&v[32..]).is_err());
+        assert!(Partition::parse(&v).is_err());
+    }
+
+    #[test]
+    fn test_section_parse_clamps_to_declared_size() {
+        // Fill sec1 completely (no trailing NUL padding inside its 16-byte
+        // payload) and follow it immediately with sec2 whose CHRP header
+        // contains '=' (0x3d, from size = 0x3d units). Section::parse must
+        // stop at sec1's declared size instead of parsing sec2's header.
+        let mut buf = Vec::new();
+        header(b"common", 2, &mut buf);
+        buf.extend_from_slice(b"a=b\0xxxxxxxxxxxx");
+        assert_eq!(buf.len(), 32);
+        header(b"system", 0x3d, &mut buf);
+        buf.resize(32 + 0x3d * 16, 0);
+
+        let sec1 = Section::parse(&buf).unwrap();
+        assert_eq!(sec1.values.len(), 1);
+        assert!(sec1.values.contains_key(&b"a"[..]));
+    }
+
+    #[test]
+    fn test_unescape_zero_run_and_truncated_escape() {
+        let out: Vec<u8> = UnescapeVal::new([0xFF, 0x00, b'x'].into_iter()).collect();
+        assert_eq!(out, b"x");
+        let out: Vec<u8> = UnescapeVal::new([0xFF, 0x80, b'y'].into_iter()).collect();
+        assert_eq!(out, b"y");
+        let out: Vec<u8> = UnescapeVal::new([0xFF, 0x80].into_iter()).collect();
+        assert!(out.is_empty());
+        let out: Vec<u8> = UnescapeVal::new([0xFF].into_iter()).collect();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_insert_variable_escapes_nul_and_ff_roundtrip() {
+        use crate::Partition as _;
+
+        // Build a partition with 40-unit (640-byte) common and system sections.
+        let mut raw = Vec::new();
+        header(b"nvram", 82, &mut raw);
+        raw.extend_from_slice(&[0; 4]);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&[0; 8]);
+        for (name, var) in [(&b"common"[..], &b"a=b"[..]), (&b"system"[..], &b"c=d"[..])] {
+            let start = raw.len();
+            header(name, 40, &mut raw);
+            raw.extend_from_slice(var);
+            raw.resize(start + 40 * 16, 0);
+        }
+        let adler = adler32::adler32(&raw[20..]).unwrap();
+        raw[16..20].copy_from_slice(&adler.to_le_bytes());
+
+        let mut part = Partition::parse(&raw).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"\x00abc\xff\xff");
+        payload.extend_from_slice(&[0x00; 130]);
+        payload.extend_from_slice(&[0xFF; 130]);
+        payload.extend_from_slice(b"end\x00");
+
+        part.insert_variable(b"bin", Cow::Owned(payload.clone()), VarType::Common);
+        part.insert_variable(b"empty", Cow::Borrowed(b""), VarType::Common);
+        part.insert_variable(b"keep", Cow::Borrowed(b"alive"), VarType::Common);
+
+        // Reading back immediately before serialization must match.
+        assert_eq!(
+            part.get_variable(b"bin", VarType::Common)
+                .unwrap()
+                .value()
+                .as_ref(),
+            payload.as_slice()
+        );
+
+        let mut serialized = Vec::new();
+        part.serialize(&mut serialized).unwrap();
+
+        let reparsed = Partition::parse(&serialized).unwrap();
+        assert_eq!(
+            reparsed
+                .get_variable(b"bin", VarType::Common)
+                .unwrap()
+                .value()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            reparsed
+                .get_variable(b"empty", VarType::Common)
+                .unwrap()
+                .value()
+                .as_ref(),
+            b""
+        );
+        assert_eq!(
+            reparsed
+                .get_variable(b"a", VarType::Common)
+                .unwrap()
+                .value()
+                .as_ref(),
+            b"b"
+        );
+        assert_eq!(
+            reparsed
+                .get_variable(b"keep", VarType::Common)
+                .unwrap()
+                .value()
+                .as_ref(),
+            b"alive"
+        );
+        assert_eq!(
+            reparsed
+                .get_variable(b"c", VarType::System)
+                .unwrap()
+                .value()
+                .as_ref(),
+            b"d"
+        );
     }
 }
