@@ -122,9 +122,13 @@ fn real_main() -> Result<()> {
     } else {
         None
     };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|e| Error::Open(device.clone(), e))?;
+    let data = if matches!(op, Op::Read(_)) {
+        apple_nvram::read_active_image(&mut file)
+    } else {
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map(|_| buf)
+    }
+    .map_err(|e| Error::Open(device.clone(), e))?;
     let mut nv = nvram_parse(&data)?;
     match op {
         Op::Read(Some(vars)) => {
