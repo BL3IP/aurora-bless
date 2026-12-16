@@ -110,6 +110,16 @@ fn real_main() -> Result<(), String> {
                     Err(e) => eprintln!("{}: {e}", net.ssid_lossy()),
                 }
             }
+            let synced: Vec<Vec<u8>> = nets.iter().map(|net| net.ssid.clone()).collect();
+            match nm::lower_remaining(dir, &synced) {
+                Ok(names) => {
+                    for name in &names {
+                        println!("{name}: now autoconnects after the networks set up on Linux");
+                    }
+                    changed |= !names.is_empty();
+                }
+                Err(e) => eprintln!("{}: {e}", dir.display()),
+            }
             if changed && dir == Path::new(NM_DIR) {
                 reload_networkmanager();
             }

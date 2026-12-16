@@ -337,6 +337,32 @@ pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32)
     }
 }
 
+/// Gives every other file this tool wrote, for a network macOS no longer
+/// lists in NVRAM, the imported networks' priority if it has none. Such files
+/// stay on Linux, and without this an upgraded system would keep them level
+/// with the user's own profiles. Returns the ids of the files changed.
+pub fn lower_remaining(dir: &Path, synced: &[Vec<u8>]) -> io::Result<Vec<String>> {
+    let mut changed = Vec::new();
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(PREFIX) || !name.ends_with(".nmconnection") || !e.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(old) = fs::read_to_string(e.path()) else { continue };
+        if keyfile_ssid(&old).is_some_and(|ssid| synced.contains(&ssid)) {
+            continue;
+        }
+        let new = ensure_priority(&old, PRIORITY);
+        if new != old {
+            write_atomic(&e.path(), &new)?;
+            changed.push(name);
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +547,26 @@ mod tests {
         let t = ensure_priority(text, PRIORITY);
         assert_eq!(t, "[connection]\nid=Home\ntype=wifi\nautoconnect-priority=-10\n\n[wifi]\nssid=Home\nautoconnect-priority=3\n");
         assert_eq!(ensure_priority("[wifi]\nssid=Home\n", PRIORITY), "[wifi]\nssid=Home\n");
+    }
+
+    #[test]
+    fn files_for_networks_macos_no_longer_lists_get_the_lower_priority() {
+        let s = Scratch::new("remaining");
+        let gone = Network { ssid: b"Cafe".to_vec(), psk: None };
+        let old_gone = render(&gone, PRIORITY).replace("autoconnect-priority=-10\n", "");
+        fs::write(s.0.join(file_name(b"Cafe")), &old_gone).unwrap();
+        let set_on_linux = render(&Network { ssid: b"Lab".to_vec(), psk: None }, PRIORITY)
+            .replace("autoconnect-priority=-10\n", "autoconnect-priority=100\n");
+        fs::write(s.0.join(file_name(b"Lab")), &set_on_linux).unwrap();
+        fs::write(s.0.join("Mine.nmconnection"), "[connection]\nid=Mine\ntype=wifi\n\n[wifi]\nssid=Mine\n").unwrap();
+        // Home is still in NVRAM: sync_network already handled it at -5.
+        sync_network(&s.0, &home(), &[], CURRENT_PRIORITY).unwrap();
+        let home_file = fs::read_to_string(s.0.join(file_name(b"Home"))).unwrap();
+        assert_eq!(lower_remaining(&s.0, &[b"Home".to_vec()]).unwrap(), vec![file_name(b"Cafe")]);
+        assert_eq!(fs::read_to_string(s.0.join(file_name(b"Cafe"))).unwrap(), render(&gone, PRIORITY));
+        assert_eq!(fs::read_to_string(s.0.join(file_name(b"Lab"))).unwrap(), set_on_linux);
+        assert_eq!(fs::read_to_string(s.0.join(file_name(b"Home"))).unwrap(), home_file);
+        assert!(!fs::read_to_string(s.0.join("Mine.nmconnection")).unwrap().contains("priority"));
+        assert!(lower_remaining(&s.0, &[b"Home".to_vec()]).unwrap().is_empty());
     }
 }

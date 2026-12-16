@@ -26,8 +26,9 @@ it to reload.
   joins the user's own network. It does not leave an active connection for
   a better one, though: if the user's network is gone when it reconnects,
   it joins an imported one and stays until the next reconnect. A profile
-  written by an older version gets the priority on the next sync; a
-  priority already in the file is kept.
+  written by an older version gets the priority on the next sync, also
+  for a network macOS no longer lists; a priority already in the file is
+  kept.
 - A network that already has a profile made on Linux (any other keyfile with
   the same SSID) is left alone.
 - A profile written before only gets its key replaced when macOS has a new
