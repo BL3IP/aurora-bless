@@ -20,6 +20,14 @@ it to reload.
 - Each network gets `/etc/NetworkManager/system-connections/aurora-macos-<SSID
   in hex>.nmconnection` (root, mode 0600), a WPA-PSK profile with the
   passphrase macOS stored, or an open profile.
+- Imported profiles autoconnect after every profile made on Linux:
+  `autoconnect-priority=-10`, and -5 for the network macOS was last on
+  (NetworkManager's default is 0), so with both in range NetworkManager
+  joins the user's own network. It does not leave an active connection for
+  a better one, though: if the user's network is gone when it reconnects,
+  it joins an imported one and stays until the next reconnect. A profile
+  written by an older version gets the priority on the next sync; a
+  priority already in the file is kept.
 - A network that already has a profile made on Linux (any other keyfile with
   the same SSID) is left alone.
 - A profile written before only gets its key replaced when macOS has a new

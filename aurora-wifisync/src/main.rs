@@ -79,15 +79,28 @@ fn real_main() -> Result<(), String> {
                 .create(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
             let linux = nm::linux_ssids(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            // The network macOS was last on is tried first among the imported ones.
+            let last: Vec<Vec<u8>> = current
+                .as_deref()
+                .map(parse::parse_networks)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|net| net.ssid)
+                .collect();
             let mut changed = false;
             for net in &nets {
-                match nm::sync_network(dir, net, &linux) {
+                let priority = if last.contains(&net.ssid) { nm::CURRENT_PRIORITY } else { nm::PRIORITY };
+                match nm::sync_network(dir, net, &linux, priority) {
                     Ok(nm::Outcome::Added) => {
                         println!("{}: added", net.ssid_lossy());
                         changed = true;
                     }
                     Ok(nm::Outcome::Updated) => {
                         println!("{}: new key from macOS", net.ssid_lossy());
+                        changed = true;
+                    }
+                    Ok(nm::Outcome::PriorityAdded) => {
+                        println!("{}: now autoconnects after the networks set up on Linux", net.ssid_lossy());
                         changed = true;
                     }
                     Ok(nm::Outcome::KeptLinuxProfile) => {

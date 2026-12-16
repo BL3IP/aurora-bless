@@ -6,6 +6,11 @@
 //! the user already set up on Linux (any other keyfile with the same SSID)
 //! is left alone. A file written before only gets its key refreshed, so
 //! settings changed on Linux (autoconnect, IP, priority) are kept.
+//!
+//! Imported profiles autoconnect below every profile made on Linux
+//! (NetworkManager's default priority is 0), so whenever NetworkManager
+//! autoconnects with both in range it picks the user's own network, not one
+//! macOS happened to join once.
 
 use std::{
     fs,
@@ -18,11 +23,21 @@ use crate::parse::{Network, Secret};
 
 pub const PREFIX: &str = "aurora-macos-";
 
+/// `autoconnect-priority` of an imported network: below the default 0 of
+/// every profile made on Linux.
+pub const PRIORITY: i32 = -10;
+/// The network macOS was last on (`current-network`): still below the
+/// profiles made on Linux, but tried before the other imported networks.
+pub const CURRENT_PRIORITY: i32 = -5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Added,
     Updated,
     Unchanged,
+    /// A file written by an older version, which had no priority, now has
+    /// the imported networks' lower one.
+    PriorityAdded,
     /// A profile made on Linux has this SSID.
     KeptLinuxProfile,
 }
@@ -124,9 +139,9 @@ fn keyfile_escape_id(s: &str) -> String {
     out
 }
 
-pub fn render(net: &Network) -> String {
+pub fn render(net: &Network, priority: i32) -> String {
     let mut s = format!(
-        "[connection]\nid={}\nuuid={}\ntype=wifi\n\n[wifi]\nmode=infrastructure\nssid={}\n\n",
+        "[connection]\nid={}\nuuid={}\ntype=wifi\nautoconnect-priority={priority}\n\n[wifi]\nmode=infrastructure\nssid={}\n\n",
         keyfile_escape_id(&net.ssid_lossy()),
         uuid(&net.ssid),
         ssid_value(&net.ssid)
@@ -198,7 +213,7 @@ pub fn linux_ssids(dir: &Path) -> io::Result<Vec<Vec<u8>>> {
 /// Replaces the key of a file written earlier, keeping everything else.
 /// If the network became open (`net.psk == None`), drops any stale
 /// `[wifi-security]` section while preserving other Linux-side edits.
-fn refresh_key(text: &str, net: &Network) -> String {
+fn refresh_key(text: &str, net: &Network, priority: i32) -> String {
     let Some(psk) = &net.psk else {
         let mut group = "";
         let mut had_security = false;
@@ -225,7 +240,7 @@ fn refresh_key(text: &str, net: &Network) -> String {
         }
         return if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
     };
-    let fresh = render(net);
+    let fresh = render(net, priority);
     let want = format!("psk={}", psk_value(psk));
     let mut group = "";
     let mut found = false;
@@ -251,6 +266,33 @@ fn refresh_key(text: &str, net: &Network) -> String {
     out.join("\n") + "\n"
 }
 
+/// Adds `autoconnect-priority` to the `[connection]` group of a file that has
+/// none (written before imported networks had a priority). A priority that is
+/// there already, ours or the user's, is kept.
+fn ensure_priority(text: &str, priority: i32) -> String {
+    let mut group = "";
+    let mut end = None;
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            group = trimmed;
+            continue;
+        }
+        if group == "[connection]" {
+            if trimmed.split_once('=').is_some_and(|(k, _)| k.trim() == "autoconnect-priority") {
+                return text.to_string();
+            }
+            if !trimmed.is_empty() {
+                end = Some(i);
+            }
+        }
+    }
+    let Some(end) = end else { return text.to_string() };
+    let mut out: Vec<String> = text.lines().map(str::to_string).collect();
+    out.insert(end + 1, format!("autoconnect-priority={priority}"));
+    out.join("\n") + "\n"
+}
+
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let tmp = path.with_extension("aurora-wifisync.tmp");
     let mut f = fs::OpenOptions::new()
@@ -272,22 +314,23 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     res
 }
 
-pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>]) -> io::Result<Outcome> {
+pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32) -> io::Result<Outcome> {
     if linux.iter().any(|s| s == &net.ssid) {
         return Ok(Outcome::KeptLinuxProfile);
     }
     let path: PathBuf = dir.join(file_name(&net.ssid));
     match fs::read_to_string(&path) {
         Ok(old) => {
-            let new = refresh_key(&old, net);
+            let refreshed = refresh_key(&old, net, priority);
+            let new = ensure_priority(&refreshed, priority);
             if new == old {
                 return Ok(Outcome::Unchanged);
             }
             write_atomic(&path, &new)?;
-            Ok(Outcome::Updated)
+            Ok(if refreshed == old { Outcome::PriorityAdded } else { Outcome::Updated })
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write_atomic(&path, &render(net))?;
+            write_atomic(&path, &render(net, priority))?;
             Ok(Outcome::Added)
         }
         Err(e) => Err(e),
@@ -338,18 +381,18 @@ mod tests {
     #[test]
     fn new_network_gets_a_private_keyfile() {
         let s = Scratch::new("new");
-        assert_eq!(sync_network(&s.0, &home(), &[]).unwrap(), Outcome::Added);
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Added);
         let p = s.0.join(file_name(b"Home"));
         let t = fs::read_to_string(&p).unwrap();
         assert!(t.contains("type=wifi\n") && t.contains("ssid=Home\n"), "{t}");
         assert!(t.contains("key-mgmt=wpa-psk\npsk=correct\\shorse\n"), "{t}");
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(sync_network(&s.0, &home(), &[]).unwrap(), Outcome::Unchanged);
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Unchanged);
     }
 
     #[test]
     fn open_network_has_no_security_group() {
-        let t = render(&Network { ssid: b"Cafe".to_vec(), psk: None });
+        let t = render(&Network { ssid: b"Cafe".to_vec(), psk: None }, PRIORITY);
         assert!(!t.contains("wifi-security"), "{t}");
     }
 
@@ -358,19 +401,19 @@ mod tests {
         let s = Scratch::new("linux");
         fs::write(s.0.join("Home.nmconnection"), "[connection]\nid=Home\n[wifi]\nssid=Home\n").unwrap();
         let linux = linux_ssids(&s.0).unwrap();
-        assert_eq!(sync_network(&s.0, &home(), &linux).unwrap(), Outcome::KeptLinuxProfile);
+        assert_eq!(sync_network(&s.0, &home(), &linux, PRIORITY).unwrap(), Outcome::KeptLinuxProfile);
         assert!(!s.0.join(file_name(b"Home")).exists());
     }
 
     #[test]
     fn new_macos_key_keeps_linux_edits() {
         let s = Scratch::new("refresh");
-        sync_network(&s.0, &home(), &[]).unwrap();
+        sync_network(&s.0, &home(), &[], PRIORITY).unwrap();
         let p = s.0.join(file_name(b"Home"));
-        let edited = fs::read_to_string(&p).unwrap().replace("type=wifi\n", "type=wifi\nautoconnect-priority=5\n");
+        let edited = fs::read_to_string(&p).unwrap().replace("autoconnect-priority=-10\n", "autoconnect-priority=5\n");
         fs::write(&p, &edited).unwrap();
         let newkey = Network { psk: Some(Secret::Psk([0x22; 32])), ..home() };
-        assert_eq!(sync_network(&s.0, &newkey, &[]).unwrap(), Outcome::Updated);
+        assert_eq!(sync_network(&s.0, &newkey, &[], PRIORITY).unwrap(), Outcome::Updated);
         let t = fs::read_to_string(&p).unwrap();
         assert!(t.contains("autoconnect-priority=5\n") && t.contains(&format!("psk={}\n", "22".repeat(32))), "{t}");
         // Our own files are not mistaken for Linux profiles.
@@ -383,7 +426,7 @@ mod tests {
             ssid: b" Lab\\Test\t1".to_vec(),
             psk: Some(Secret::Passphrase("p\\a\tb".into())),
         };
-        let t = render(&net);
+        let t = render(&net, PRIORITY);
         assert!(t.contains("id=\\sLab\\\\Test\\t1\n"), "{t}");
         assert!(t.contains("psk=p\\\\a\\tb\n"), "{t}");
     }
@@ -391,19 +434,19 @@ mod tests {
     #[test]
     fn refresh_removes_wifi_security_when_network_becomes_open() {
         let s = Scratch::new("to-open");
-        sync_network(&s.0, &home(), &[]).unwrap();
+        sync_network(&s.0, &home(), &[], PRIORITY).unwrap();
         let p = s.0.join(file_name(b"Home"));
         let edited = fs::read_to_string(&p)
             .unwrap()
-            .replace("type=wifi\n", "type=wifi\nautoconnect-priority=5\n");
+            .replace("autoconnect-priority=-10\n", "autoconnect-priority=5\n");
         fs::write(&p, &edited).unwrap();
         let open = Network { ssid: b"Home".to_vec(), psk: None };
-        assert_eq!(sync_network(&s.0, &open, &[]).unwrap(), Outcome::Updated);
+        assert_eq!(sync_network(&s.0, &open, &[], PRIORITY).unwrap(), Outcome::Updated);
         let t = fs::read_to_string(&p).unwrap();
         assert!(!t.contains("[wifi-security]"), "{t}");
         assert!(!t.contains("psk="), "{t}");
         assert!(t.contains("autoconnect-priority=5\n"), "{t}");
-        assert_eq!(sync_network(&s.0, &open, &[]).unwrap(), Outcome::Unchanged);
+        assert_eq!(sync_network(&s.0, &open, &[], PRIORITY).unwrap(), Outcome::Unchanged);
     }
 
     #[test]
@@ -416,7 +459,7 @@ mod tests {
         .unwrap();
         let linux = linux_ssids(&s.0).unwrap();
         let net = Network { ssid: b"Lab\\Test 1".to_vec(), psk: None };
-        assert_eq!(sync_network(&s.0, &net, &linux).unwrap(), Outcome::KeptLinuxProfile);
+        assert_eq!(sync_network(&s.0, &net, &linux, PRIORITY).unwrap(), Outcome::KeptLinuxProfile);
     }
 
     #[test]
@@ -426,5 +469,57 @@ mod tests {
         fs::create_dir(&target_dir).unwrap();
         assert!(write_atomic(&target_dir, "psk=supersecret\n").is_err());
         assert!(!target_dir.with_extension("aurora-wifisync.tmp").exists());
+    }
+
+    #[test]
+    fn imported_networks_autoconnect_below_linux_profiles() {
+        let s = Scratch::new("priority");
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Added);
+        let t = fs::read_to_string(s.0.join(file_name(b"Home"))).unwrap();
+        assert!(t.starts_with("[connection]\n") && t.contains("type=wifi\nautoconnect-priority=-10\n\n[wifi]"), "{t}");
+        let cafe = Network { ssid: b"Cafe".to_vec(), psk: None };
+        assert_eq!(sync_network(&s.0, &cafe, &[], CURRENT_PRIORITY).unwrap(), Outcome::Added);
+        let t = fs::read_to_string(s.0.join(file_name(b"Cafe"))).unwrap();
+        assert!(t.contains("autoconnect-priority=-5\n"), "{t}");
+        // NetworkManager's default for a profile made on Linux is 0.
+        assert!(PRIORITY < CURRENT_PRIORITY && CURRENT_PRIORITY < 0);
+    }
+
+    #[test]
+    fn a_file_from_an_older_version_gets_the_lower_priority_once() {
+        let s = Scratch::new("migrate");
+        let p = s.0.join(file_name(b"Home"));
+        let old = render(&home(), PRIORITY).replace("autoconnect-priority=-10\n", "");
+        fs::write(&p, &old).unwrap();
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::PriorityAdded);
+        let t = fs::read_to_string(&p).unwrap();
+        assert_eq!(t, render(&home(), PRIORITY), "{t}");
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Unchanged);
+        // A new key and the missing priority arrive together.
+        fs::write(&p, &old).unwrap();
+        let newkey = Network { psk: Some(Secret::Psk([0x22; 32])), ..home() };
+        assert_eq!(sync_network(&s.0, &newkey, &[], PRIORITY).unwrap(), Outcome::Updated);
+        let t = fs::read_to_string(&p).unwrap();
+        assert!(t.contains("autoconnect-priority=-10\n") && t.contains(&format!("psk={}\n", "22".repeat(32))), "{t}");
+    }
+
+    #[test]
+    fn a_priority_set_on_linux_is_kept() {
+        let s = Scratch::new("user-priority");
+        let p = s.0.join(file_name(b"Home"));
+        for set in ["autoconnect-priority=20\n", "autoconnect-priority = 0\n"] {
+            let edited = render(&home(), PRIORITY).replace("autoconnect-priority=-10\n", set);
+            fs::write(&p, &edited).unwrap();
+            assert_eq!(sync_network(&s.0, &home(), &[], CURRENT_PRIORITY).unwrap(), Outcome::Unchanged);
+            assert_eq!(fs::read_to_string(&p).unwrap(), edited);
+        }
+    }
+
+    #[test]
+    fn the_priority_goes_into_the_connection_group_only() {
+        let text = "[connection]\nid=Home\ntype=wifi\n\n[wifi]\nssid=Home\nautoconnect-priority=3\n";
+        let t = ensure_priority(text, PRIORITY);
+        assert_eq!(t, "[connection]\nid=Home\ntype=wifi\nautoconnect-priority=-10\n\n[wifi]\nssid=Home\nautoconnect-priority=3\n");
+        assert_eq!(ensure_priority("[wifi]\nssid=Home\n", PRIORITY), "[wifi]\nssid=Home\n");
     }
 }
