@@ -79,9 +79,18 @@ fn real_main() -> Result<(), String> {
                 .create(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
             let linux = nm::linux_ssids(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            // The network macOS was last on is tried first among the imported ones.
+            let last: Vec<Vec<u8>> = current
+                .as_deref()
+                .map(parse::parse_networks)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|net| net.ssid)
+                .collect();
             let mut changed = false;
             for net in &nets {
-                match nm::sync_network(dir, net, &linux) {
+                let priority = if last.contains(&net.ssid) { nm::CURRENT_PRIORITY } else { nm::PRIORITY };
+                match nm::sync_network(dir, net, &linux, priority) {
                     Ok(nm::Outcome::Added) => {
                         println!("{}: added", net.ssid_lossy());
                         changed = true;
@@ -90,12 +99,26 @@ fn real_main() -> Result<(), String> {
                         println!("{}: new key from macOS", net.ssid_lossy());
                         changed = true;
                     }
+                    Ok(nm::Outcome::PriorityAdded) => {
+                        println!("{}: now autoconnects after the networks set up on Linux", net.ssid_lossy());
+                        changed = true;
+                    }
                     Ok(nm::Outcome::KeptLinuxProfile) => {
                         println!("{}: kept the profile made on Linux", net.ssid_lossy())
                     }
                     Ok(nm::Outcome::Unchanged) => {}
                     Err(e) => eprintln!("{}: {e}", net.ssid_lossy()),
                 }
+            }
+            let synced: Vec<Vec<u8>> = nets.iter().map(|net| net.ssid.clone()).collect();
+            match nm::lower_remaining(dir, &synced) {
+                Ok(names) => {
+                    for name in &names {
+                        println!("{name}: now autoconnects after the networks set up on Linux");
+                    }
+                    changed |= !names.is_empty();
+                }
+                Err(e) => eprintln!("{}: {e}", dir.display()),
             }
             if changed && dir == Path::new(NM_DIR) {
                 reload_networkmanager();
