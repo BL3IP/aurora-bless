@@ -65,8 +65,8 @@ fn real_main() -> Result<(), String> {
         .get_variable(PREFERRED_VAR.as_bytes(), VarType::System)
         .map(|v| v.value());
     if current.is_none() && preferred.is_none() {
+        // sync still has the files it wrote earlier to look after.
         println!("no Wi-Fi networks saved in NVRAM");
-        return Ok(());
     }
     let nets = parse::merge_networks(current.as_deref(), preferred.as_deref());
 
@@ -99,10 +99,6 @@ fn real_main() -> Result<(), String> {
                         println!("{}: new key from macOS", net.ssid_lossy());
                         changed = true;
                     }
-                    Ok(nm::Outcome::PriorityAdded) => {
-                        println!("{}: now autoconnects after the networks set up on Linux", net.ssid_lossy());
-                        changed = true;
-                    }
                     Ok(nm::Outcome::KeptLinuxProfile) => {
                         println!("{}: kept the profile made on Linux", net.ssid_lossy())
                     }
@@ -110,8 +106,7 @@ fn real_main() -> Result<(), String> {
                     Err(e) => eprintln!("{}: {e}", net.ssid_lossy()),
                 }
             }
-            let synced: Vec<Vec<u8>> = nets.iter().map(|net| net.ssid.clone()).collect();
-            match nm::lower_remaining(dir, &synced) {
+            match nm::add_missing_priorities(dir, &last) {
                 Ok(names) => {
                     for name in &names {
                         println!("{name}: now autoconnects after the networks set up on Linux");
