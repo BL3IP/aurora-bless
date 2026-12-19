@@ -49,6 +49,8 @@ impl Scratch {
             .arg("sync")
             .arg("-c")
             .arg(self.0.join("connections"))
+            .arg("-s")
+            .arg(self.0.join("state"))
             .output()
             .unwrap();
         assert!(out.status.success(), "aurora-wifisync failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -69,4 +71,67 @@ fn old_profiles_get_the_lower_priority_when_nvram_has_no_networks() {
     s.sync();
     let t = fs::read_to_string(s.profile()).unwrap();
     assert!(t.contains("type=wifi\nautoconnect-priority=-10\n\n[wifi]"), "{t}");
+}
+
+#[test]
+fn a_priority_set_to_zero_on_linux_is_kept() {
+    let s = Scratch::new("zero");
+    fs::write(s.profile(), OLD_PROFILE).unwrap();
+    s.sync();
+    assert!(fs::read_to_string(s.profile()).unwrap().contains("autoconnect-priority=-10\n"));
+    assert!(s.0.join("state/priorities-added").is_file());
+    // `nmcli connection modify <id> connection.autoconnect-priority 0`:
+    // NetworkManager leaves its default 0 out of the file it writes.
+    fs::write(s.profile(), OLD_PROFILE).unwrap();
+    let out = s.sync();
+    assert_eq!(fs::read_to_string(s.profile()).unwrap(), OLD_PROFILE);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "no Wi-Fi networks saved in NVRAM\n");
+}
+
+#[test]
+fn a_sync_into_another_directory_needs_its_own_state_directory() {
+    let s = Scratch::new("needs-state");
+    let out = Command::new(env!("CARGO_BIN_EXE_aurora-wifisync"))
+        .arg("-d")
+        .arg(s.0.join("nvram.bin"))
+        .arg("sync")
+        .arg("-c")
+        .arg(s.0.join("connections"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--state"), "{err}");
+}
+
+#[test]
+fn an_option_without_its_value_is_a_usage_error() {
+    let s = Scratch::new("no-value");
+    let connections = s.0.join("connections").into_os_string();
+    let state = s.0.join("state").into_os_string();
+    for args in [["-c".into(), connections, "-s".into()], ["-s".into(), state, "-c".into()]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_aurora-wifisync"))
+            .arg("-d")
+            .arg(s.0.join("nvram.bin"))
+            .arg("sync")
+            .args(&args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_record_that_cannot_be_read_leaves_the_profiles_alone() {
+    let s = Scratch::new("state-is-a-file");
+    fs::write(s.profile(), OLD_PROFILE).unwrap();
+    // A file where the state directory should be: whether the pass ran
+    // before cannot be told.
+    fs::write(s.0.join("state"), "").unwrap();
+    let out = s.sync();
+    assert_eq!(fs::read_to_string(s.profile()).unwrap(), OLD_PROFILE);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("state/priorities-added: "), "{err}");
 }

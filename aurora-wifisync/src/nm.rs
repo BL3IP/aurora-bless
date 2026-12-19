@@ -340,7 +340,9 @@ pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32)
 /// NVRAM lists, because `sync_network` never rewrites the file of a network
 /// macOS no longer lists or of one that now has a profile made on Linux, and
 /// without a priority such a file stays level with the user's own profiles.
-/// Returns the names of the files changed.
+/// The caller runs this once: a file NetworkManager wrote for a profile the
+/// user set to priority 0 has no priority either. Returns the names of the
+/// files changed.
 pub fn add_missing_priorities(dir: &Path, last: &[Vec<u8>]) -> io::Result<Vec<String>> {
     let mut changed = Vec::new();
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -549,6 +551,17 @@ mod tests {
             assert!(add_missing_priorities(&s.0, &[b"Home".to_vec()]).unwrap().is_empty());
             assert_eq!(fs::read_to_string(&p).unwrap(), edited);
         }
+    }
+
+    #[test]
+    fn syncing_a_network_keeps_a_priority_set_to_zero_on_linux() {
+        let s = Scratch::new("zero");
+        let p = s.0.join(file_name(b"Home"));
+        // NetworkManager leaves its default 0 out of the file it writes.
+        let zero = render(&home(), PRIORITY).replace("autoconnect-priority=-10\n", "");
+        fs::write(&p, &zero).unwrap();
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Unchanged);
+        assert_eq!(fs::read_to_string(&p).unwrap(), zero);
     }
 
     #[test]

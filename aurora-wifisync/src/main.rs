@@ -14,6 +14,10 @@ use apple_nvram::{nvram_parse, VarType};
 const PREFERRED_VAR: &str = "preferred-networks";
 const CURRENT_VAR: &str = "current-network";
 const NM_DIR: &str = "/etc/NetworkManager/system-connections";
+const STATE_DIR: &str = "/var/lib/aurora-wifisync";
+/// In the state directory once the files written before imported networks
+/// had a priority have been given one.
+const PRIORITIES_ADDED: &str = "priorities-added";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -49,8 +53,13 @@ fn real_main() -> Result<(), String> {
         .subcommand(
             clap::Command::new("sync")
                 .about("Add the Wi-Fi networks saved in macOS to NetworkManager")
-                .arg(clap::arg!(-c --config [CONFIG] "NetworkManager system-connections directory.")
-                    .default_value(NM_DIR)),
+                // A sync into another directory keeps its own record, so it
+                // cannot mark the system's profiles as done.
+                .arg(clap::arg!(-c --config <CONFIG> "NetworkManager system-connections directory.")
+                    .default_value(NM_DIR)
+                    .requires("state"))
+                .arg(clap::arg!(-s --state <STATE> "Where to record what a sync does only once.")
+                    .default_value(STATE_DIR)),
         )
         .get_matches();
 
@@ -73,6 +82,7 @@ fn real_main() -> Result<(), String> {
     match matches.subcommand() {
         Some(("sync", args)) => {
             let dir = Path::new(args.get_one::<String>("config").unwrap());
+            let state = Path::new(args.get_one::<String>("state").unwrap());
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -106,14 +116,27 @@ fn real_main() -> Result<(), String> {
                     Err(e) => eprintln!("{}: {e}", net.ssid_lossy()),
                 }
             }
-            match nm::add_missing_priorities(dir, &last) {
-                Ok(names) => {
-                    for name in &names {
-                        println!("{name}: now autoconnects after the networks set up on Linux");
+            // Only once: NetworkManager leaves its default priority 0 out of
+            // the files it writes, so after this a file without a priority is
+            // one the user set to 0 on Linux, and it stays as it is.
+            let done = state.join(PRIORITIES_ADDED);
+            match done.try_exists() {
+                Ok(true) => {}
+                Ok(false) => match nm::add_missing_priorities(dir, &last) {
+                    Ok(names) => {
+                        for name in &names {
+                            println!("{name}: now autoconnects after the networks set up on Linux");
+                        }
+                        changed |= !names.is_empty();
+                        if let Err(e) = fs::create_dir_all(state).and_then(|()| fs::write(&done, "")) {
+                            eprintln!("{}: {e}", done.display());
+                        }
                     }
-                    changed |= !names.is_empty();
-                }
-                Err(e) => eprintln!("{}: {e}", dir.display()),
+                    Err(e) => eprintln!("{}: {e}", dir.display()),
+                },
+                // Whether the pass ran before cannot be told, so it does
+                // not run: it would lower a priority set to 0 on Linux.
+                Err(e) => eprintln!("{}: {e}", done.display()),
             }
             if changed && dir == Path::new(NM_DIR) {
                 reload_networkmanager();
