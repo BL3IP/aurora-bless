@@ -25,10 +25,16 @@ it to reload.
   (NetworkManager's default is 0), so with both in range NetworkManager
   joins the user's own network. It does not leave an active connection for
   a better one, though: if the user's network is gone when it reconnects,
-  it joins an imported one and stays until the next reconnect. A profile
-  written by an older version gets the priority on the next sync, also
-  for a network macOS no longer lists; a priority already in the file is
-  kept.
+  it joins an imported one and stays until the next reconnect.
+- A profile written by an older version has no priority and gets one on
+  the next sync, also for a network macOS no longer lists or one that has
+  a profile made on Linux by now. A priority already in the file is kept.
+  This runs once, recorded in `/var/lib/aurora-wifisync/priorities-added`:
+  NetworkManager leaves its default priority 0 out of the files it writes,
+  so afterwards a profile without a priority is one the user set to 0 on
+  Linux, and it stays that way. A sync into another directory with
+  `--config` needs its own `--state` directory, so that it cannot mark the
+  system's profiles as done.
 - A network that already has a profile made on Linux (any other keyfile with
   the same SSID) is left alone.
 - A profile written before only gets its key replaced when macOS has a new
