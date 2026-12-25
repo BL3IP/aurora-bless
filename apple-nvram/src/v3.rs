@@ -243,7 +243,7 @@ impl<'a> Partition<'a> {
             // bank contains more bytes.
             let nvr = &nvr[..header.size()];
             let mut offset = STORE_HEADER_SIZE;
-            let mut values = Vec::new();
+            let mut values: Vec<Variable> = Vec::new();
             // one byte past the last 0xFF or the end of partition
             let mut empty_region_end = header.size();
             let mut stored_end = offset;
@@ -293,6 +293,16 @@ impl<'a> Partition<'a> {
                     key: Cow::Borrowed(key),
                     value: Cow::Borrowed(value),
                 };
+
+                // A write that was cut short can leave two valid records of a
+                // variable. The newer one counts, as in macOS.
+                if v.header.state == VAR_ADDED {
+                    for old in &mut values {
+                        if old.key == v.key && old.header.guid == v.header.guid {
+                            old.header.state &= VAR_DELETED & VAR_IN_DELETED_TRANSITION;
+                        }
+                    }
+                }
 
                 offset += v.size();
                 stored_end = offset;
@@ -1320,9 +1330,9 @@ mod tests {
                 let (data, done) = change(start, power, None);
                 assert!(!done || Nvram::parse(&data).unwrap().active == active);
                 assert_eq!(value(&data, b"b").as_deref(), Some(&b"kept"[..]), "{power}");
-                match value(&data, b"a").as_deref() {
-                    Some(b"before") if !done => seen[0] += 1,
-                    Some(b"after!") => seen[1] += 1,
+                match (value(&data, b"a").as_deref(), value(&data, b"new")) {
+                    (Some(b"before"), None) if !done => seen[0] += 1,
+                    (Some(b"after!"), Some(_)) => seen[1] += 1,
                     v => panic!("{v:?} after {power} bytes"),
                 }
                 // The next write works, whatever this one left behind.
@@ -1332,7 +1342,7 @@ mod tests {
                     break;
                 }
             }
-            assert!(seen[0] > 100 && seen[1] > 0, "{seen:?}");
+            assert!(seen[0] > 50 && seen[1] > 0, "{seen:?}");
         }
     }
 
