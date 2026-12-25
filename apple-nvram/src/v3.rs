@@ -290,10 +290,11 @@ impl<'a> Partition<'a> {
                 let v_end = v_begin + v_header.data_size as usize;
                 let value = &nvr[v_begin..v_end];
 
-                let crc = crc32fast::hash(value);
-                if crc != v_header.crc {
-                    return Err(V3Error::ParseError);
-                }
+                // A record whose value does not match its CRC stays in the list,
+                // so that it keeps its place when the bank is written again,
+                // but it does not count: see `Variable::live`. XNU skips only
+                // that record too. Turning down the whole bank would leave us
+                // reading and writing an older one that nothing else uses.
                 let v = Variable {
                     header: v_header,
                     key: Cow::Borrowed(key),
@@ -301,10 +302,10 @@ impl<'a> Partition<'a> {
                 };
 
                 // A write that was cut short can leave two valid records of a
-                // variable. The newer one counts, as in macOS.
-                if v.header.state == VAR_ADDED {
+                // variable. The newer one counts, as in macOS. A damaged one doesn't.
+                if v.live() {
                     for old in &mut values {
-                        if old.key == v.key && old.header.guid == v.header.guid {
+                        if old.live() && old.key == v.key && old.header.guid == v.header.guid {
                             old.header.state &= VAR_DELETED & VAR_IN_DELETED_TRANSITION;
                         }
                     }
@@ -372,7 +373,7 @@ impl<'a> Partition<'a> {
     fn system_used(&self) -> usize {
         self.values
             .iter()
-            .filter(|&v| v.header.state == VAR_ADDED && v.header.guid == APPLE_SYSTEM_VARIABLE_GUID)
+            .filter(|&v| v.live() && v.header.guid == APPLE_SYSTEM_VARIABLE_GUID)
             .fold(0, |acc, v| acc + v.size())
     }
 
@@ -380,7 +381,7 @@ impl<'a> Partition<'a> {
     fn common_used(&self) -> usize {
         self.values
             .iter()
-            .filter(|&v| v.header.state == VAR_ADDED && v.header.guid == APPLE_COMMON_VARIABLE_GUID)
+            .filter(|&v| v.live() && v.header.guid == APPLE_COMMON_VARIABLE_GUID)
             .fold(0, |acc, v| acc + v.size())
     }
 
@@ -421,7 +422,7 @@ impl<'a> Partition<'a> {
     }
 
     fn variables(&self) -> impl Iterator<Item = &Variable<'a>> {
-        self.values.iter().filter(|v| v.header.state == VAR_ADDED)
+        self.values.iter().filter(|v| v.live())
     }
 
     fn clone_active(&self) -> crate::Result<Partition<'a>> {
@@ -445,7 +446,7 @@ impl<'a> Partition<'a> {
 impl<'a> crate::Partition<'a> for Partition<'a> {
     fn get_variable(&self, key: &[u8], typ: VarType) -> Option<&dyn crate::Variable<'a>> {
         self.values.iter().find_map(|e| {
-            if e.key == key && e.typ() == typ && e.header.state == VAR_ADDED {
+            if e.key == key && e.typ() == typ && e.live() {
                 Some(e as &dyn crate::Variable<'a>)
             } else {
                 None
@@ -588,6 +589,11 @@ impl<'a> Variable<'a> {
         VAR_HEADER_SIZE
             .saturating_add(self.header.name_size as usize)
             .saturating_add(self.header.data_size as usize)
+    }
+
+    /// The record is in use and its value is intact.
+    fn live(&self) -> bool {
+        self.header.state == VAR_ADDED && crc32fast::hash(&self.value) == self.header.crc
     }
 
     fn typ(&self) -> VarType {
@@ -737,7 +743,6 @@ pub(crate) fn read_active_partition<R: std::io::Read + std::io::Seek>(
         read_to(r, &mut buf, &mut loaded, STORE_HEADER_SIZE)?;
 
         let mut offset = STORE_HEADER_SIZE;
-        let mut corrupt = false;
 
         while offset + VAR_HEADER_SIZE < store_size {
             read_to(r, &mut buf, &mut loaded, offset + VAR_HEADER_SIZE)?;
@@ -752,25 +757,17 @@ pub(crate) fn read_active_partition<R: std::io::Read + std::io::Seek>(
                 break;
             }
 
-            let (name_size, data_size, crc) = {
+            let var_size = {
                 let Ok(v_header) = VarHeader::parse(&buf[offset..store_size]) else {
                     break;
                 };
-                (v_header.name_size as usize, v_header.data_size as usize, v_header.crc)
+                VAR_HEADER_SIZE + v_header.name_size as usize + v_header.data_size as usize
             };
-            let var_size = VAR_HEADER_SIZE + name_size + data_size;
             read_to(r, &mut buf, &mut loaded, offset + var_size)?;
-
-            let v_begin = offset + VAR_HEADER_SIZE + name_size;
-            let v_end = v_begin + data_size;
-            if crc32fast::hash(&buf[v_begin..v_end]) != crc {
-                corrupt = true;
-                break;
-            }
             offset += var_size;
         }
 
-        if !corrupt && Partition::parse(&buf).is_ok() {
+        if Partition::parse(&buf).is_ok() {
             return Ok(Some(buf));
         }
     }
@@ -1395,7 +1392,7 @@ mod tests {
         Ok(())
     }
 
-    fn value(data: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    fn common_value(data: &[u8], key: &[u8]) -> Option<Vec<u8>> {
         let nv = Nvram::parse(data).unwrap();
         let v = nv.active_part().get_variable(key, VarType::Common);
         v.map(|v| v.value().into_owned())
@@ -1445,21 +1442,45 @@ mod tests {
             for power in 0.. {
                 let (data, done) = change(start, power, None);
                 assert!(!done || Nvram::parse(&data).unwrap().active == active);
-                assert_eq!(value(&data, b"b").as_deref(), Some(&b"kept"[..]), "{power}");
-                match (value(&data, b"a").as_deref(), value(&data, b"new")) {
+                assert_eq!(common_value(&data, b"b").as_deref(), Some(&b"kept"[..]), "{power}");
+                match (common_value(&data, b"a").as_deref(), common_value(&data, b"new")) {
                     (Some(b"before"), None) if !done => seen[0] += 1,
                     (Some(b"after!"), Some(_)) => seen[1] += 1,
                     v => panic!("{v:?} after {power} bytes"),
                 }
                 // The next write works, whatever this one left behind.
                 let (data, _) = change(&data, usize::MAX, None);
-                assert_eq!(value(&data, b"a").as_deref(), Some(&b"after!"[..]));
+                assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"after!"[..]));
                 if done {
                     break;
                 }
             }
             assert!(seen[0] > 50 && seen[1] > 0, "{seen:?}");
         }
+    }
+
+    #[test]
+    fn test_damaged_newer_record_does_not_hide_the_older() {
+        let mut data = change(&stores()[0], usize::MAX, None).0;
+        let state = |data: &[u8], v: &[u8]| {
+            let at = data.windows(v.len()).position(|w| w == v).unwrap();
+            at - b"a\0".len() - VAR_HEADER_SIZE + 2
+        };
+        // Both records valid, as after a cut, and the newer one damaged.
+        let old = state(&data, b"before");
+        data[old] = VAR_ADDED;
+        assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"after!"[..]));
+        let at = data.windows(6).position(|w| w == b"after!").unwrap();
+        data[at] ^= 1;
+        assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"before"[..]));
+        // A write of another variable leaves it so.
+        let mut nvr = TestNvram::new(data.clone());
+        let mut nv = Nvram::parse(&data).unwrap();
+        nv.active_part_mut()
+            .insert_variable(b"c", Cow::Borrowed(b"1"), VarType::Common);
+        nv.apply(&mut nvr).unwrap();
+        assert_eq!(nvr.data[old], VAR_ADDED);
+        assert_eq!(common_value(&nvr.data, b"a").as_deref(), Some(&b"before"[..]));
     }
 
     #[test]
@@ -1470,8 +1491,8 @@ mod tests {
             assert_eq!(at / PARTITION_SIZE, bank);
             let (data, done) = change(start, usize::MAX, Some(at));
             assert!(!done);
-            assert_eq!(value(&data, b"a").as_deref(), Some(&b"before"[..]));
-            assert_eq!(value(&data, b"b").as_deref(), Some(&b"kept"[..]));
+            assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"before"[..]));
+            assert_eq!(common_value(&data, b"b").as_deref(), Some(&b"kept"[..]));
         }
     }
 
@@ -1546,29 +1567,92 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_active_partition_skips_corrupt_highest_generation() {
-        let mut img = vec![0xFFu8; 16 * PARTITION_SIZE];
-        let good = make_v3_bank(5, b"backlight-nits", b"0x008c0000");
-        let mut bad = make_v3_bank(6, b"backlight-nits", b"0x01000000");
-        // Corrupt a payload byte so CRC fails on gen 6.
-        let last_var_byte = STORE_HEADER_SIZE + VAR_HEADER_SIZE + b"backlight-nits".len() + 2;
-        bad[last_var_byte] ^= 0xFF;
-        img[0..PARTITION_SIZE].copy_from_slice(&good);
-        img[PARTITION_SIZE..2 * PARTITION_SIZE].copy_from_slice(&bad);
-
-        let mut reader = CountingReader::new(img.clone());
-        let active = crate::read_active_image(&mut reader).unwrap();
-        let mut fast_nv = crate::nvram_parse(&active).unwrap();
-        let mut full_nv = crate::nvram_parse(&img).unwrap();
-        assert_eq!(
-            fast_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value(),
-            full_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value()
-        );
-        assert_eq!(
-            fast_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value().as_ref(),
-            b"0x008c0000"
-        );
+    /// Two banks; the newer one ends in a record that a power cut tore, and
+    /// `state` says whether that record was still in use.
+    fn banks_with_a_torn_record(state: u8) -> Vec<u8> {
+        let old = make_v3_bank(5, b"boot-volume", b"old");
+        let mut new = make_v3_bank(6, b"boot-volume", b"new");
+        let torn = STORE_HEADER_SIZE + VAR_HEADER_SIZE + b"boot-volume\0new".len();
+        let mut record = Vec::new();
+        VarHeader {
+            state,
+            attrs: 0,
+            name_size: b"torn\0".len() as u32,
+            data_size: 8,
+            guid: APPLE_SYSTEM_VARIABLE_GUID,
+            crc: crc32fast::hash(b"complete"),
+        }
+        .serialize(&mut record);
+        record.extend_from_slice(b"torn\0comp\xff\xff\xff\xff");
+        new[torn..torn + record.len()].copy_from_slice(&record);
+        [old, new].concat()
     }
 
+    fn value<'a>(nv: &mut dyn crate::Nvram<'a>, key: &[u8]) -> Option<Vec<u8>> {
+        nv.active_part_mut()
+            .get_variable(key, VarType::System)
+            .map(|v| v.value().into_owned())
+    }
+
+    #[test]
+    fn a_torn_record_does_not_hide_the_newest_bank() -> crate::Result<()> {
+        for state in [VAR_ADDED, VAR_ADDED & VAR_DELETED & VAR_IN_DELETED_TRANSITION] {
+            let mut nvr = TestNvram::new(banks_with_a_torn_record(state));
+            let before = nvr.get_data().to_owned();
+
+            let mut nv = crate::nvram_parse(&before)?;
+            assert_eq!(value(&mut *nv, b"boot-volume").as_deref(), Some(&b"new"[..]));
+            assert_eq!(value(&mut *nv, b"torn"), None);
+            let mut reader = CountingReader::new(before.clone());
+            let active = crate::read_active_image(&mut reader).unwrap();
+            let mut fast = crate::nvram_parse(&active)?;
+            assert_eq!(value(&mut *fast, b"boot-volume").as_deref(), Some(&b"new"[..]));
+            assert_eq!(value(&mut *fast, b"torn"), None);
+
+            // A change goes to the bank everything else reads, after the torn
+            // record, which keeps its bytes.
+            nv.active_part_mut().insert_variable(
+                b"boot-volume",
+                Cow::Borrowed(b"changed"),
+                VarType::System,
+            );
+            nv.apply(&mut nvr)?;
+            assert_eq!(nvr.erase_count, 0);
+            let after = nvr.get_data().to_owned();
+            assert_eq!(after[..PARTITION_SIZE], before[..PARTITION_SIZE]);
+            let torn = PARTITION_SIZE
+                + STORE_HEADER_SIZE
+                + VAR_HEADER_SIZE
+                + b"boot-volume\0new".len();
+            let end = torn + VAR_HEADER_SIZE + b"torn\0complete".len();
+            assert_eq!(after[torn..end], before[torn..end]);
+            let mut nv = crate::nvram_parse(&after)?;
+            assert_eq!(value(&mut *nv, b"boot-volume").as_deref(), Some(&b"changed"[..]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_record_is_left_behind_at_rollover() -> crate::Result<()> {
+        let mut nvr = TestNvram::new(banks_with_a_torn_record(VAR_ADDED));
+        let data = nvr.get_data().to_owned();
+        let mut nv = Nvram::parse(&data)?;
+        assert_eq!(nv.active, 1);
+        // Too much for what is left of the bank, but not for a fresh one.
+        for fill in [b'a', b'b'] {
+            nv.active_part_mut().insert_variable(
+                b"big",
+                Cow::Owned(vec![fill; 40_000]),
+                VarType::Common,
+            );
+        }
+        nv.apply(&mut nvr)?;
+        let after = nvr.get_data().to_owned();
+        let nv = Nvram::parse(&after)?;
+        assert_eq!(nv.active, 0);
+        assert_eq!(nv.active_part().header.generation, 7);
+        let keys: Vec<_> = nv.active_part().values.iter().map(|v| v.key.to_vec()).collect();
+        assert_eq!(keys, [b"boot-volume".to_vec(), b"big".to_vec()]);
+        Ok(())
+    }
 }
