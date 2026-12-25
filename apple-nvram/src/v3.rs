@@ -296,10 +296,10 @@ impl<'a> Partition<'a> {
                 };
 
                 // A write that was cut short can leave two valid records of a
-                // variable. The newer one counts, as in macOS.
-                if v.header.state == VAR_ADDED {
+                // variable. The newer one counts, as in macOS. A damaged one doesn't.
+                if v.live() {
                     for old in &mut values {
-                        if old.key == v.key && old.header.guid == v.header.guid {
+                        if old.live() && old.key == v.key && old.header.guid == v.header.guid {
                             old.header.state &= VAR_DELETED & VAR_IN_DELETED_TRANSITION;
                         }
                     }
@@ -1341,6 +1341,30 @@ mod tests {
             }
             assert!(seen[0] > 50 && seen[1] > 0, "{seen:?}");
         }
+    }
+
+    #[test]
+    fn test_damaged_newer_record_does_not_hide_the_older() {
+        let mut data = change(&stores()[0], usize::MAX, None).0;
+        let state = |data: &[u8], v: &[u8]| {
+            let at = data.windows(v.len()).position(|w| w == v).unwrap();
+            at - b"a\0".len() - VAR_HEADER_SIZE + 2
+        };
+        // Both records valid, as after a cut, and the newer one damaged.
+        let old = state(&data, b"before");
+        data[old] = VAR_ADDED;
+        assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"after!"[..]));
+        let at = data.windows(6).position(|w| w == b"after!").unwrap();
+        data[at] ^= 1;
+        assert_eq!(common_value(&data, b"a").as_deref(), Some(&b"before"[..]));
+        // A write of another variable leaves it so.
+        let mut nvr = TestNvram::new(data.clone());
+        let mut nv = Nvram::parse(&data).unwrap();
+        nv.active_part_mut()
+            .insert_variable(b"c", Cow::Borrowed(b"1"), VarType::Common);
+        nv.apply(&mut nvr).unwrap();
+        assert_eq!(nvr.data[old], VAR_ADDED);
+        assert_eq!(common_value(&nvr.data, b"a").as_deref(), Some(&b"before"[..]));
     }
 
     #[test]
