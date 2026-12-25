@@ -717,6 +717,9 @@ mod tests {
                 self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
                 Ok(())
             }
+            fn verify(&mut self, _offset: u32, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
         let mut data = bank(u32::MAX);
